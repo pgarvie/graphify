@@ -173,6 +173,97 @@ Source: {url}
     return content, filename
 
 
+def _youtube_video_id(url: str) -> str | None:
+    """Extract the video ID from any standard YouTube URL form."""
+    parsed = urllib.parse.urlparse(url)
+    # youtu.be/VIDEO_ID
+    if "youtu.be" in parsed.netloc:
+        return parsed.path.lstrip("/").split("/")[0] or None
+    # youtube.com/watch?v=VIDEO_ID
+    qs = urllib.parse.parse_qs(parsed.query)
+    if "v" in qs:
+        return qs["v"][0]
+    # youtube.com/shorts/VIDEO_ID  youtube.com/embed/VIDEO_ID  youtube.com/live/VIDEO_ID
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) >= 2 and parts[0] in ("shorts", "embed", "live", "v"):
+        return parts[1]
+    return None
+
+
+def _fetch_youtube(url: str, author: str | None, contributor: str | None) -> tuple[str, str]:
+    """Fetch a YouTube video: transcript via youtube-transcript-api, with metadata from oEmbed."""
+    video_id = _youtube_video_id(url)
+    now = datetime.now(timezone.utc).isoformat()
+
+    # --- metadata via YouTube oEmbed (no API key) ---
+    title = url
+    channel = ""
+    try:
+        oembed_url = f"https://www.youtube.com/oembed?url={urllib.parse.quote(url)}&format=json"
+        data = json.loads(safe_fetch_text(oembed_url))
+        title = data.get("title", url)
+        channel = data.get("author_name", "")
+    except Exception:
+        pass
+
+    # --- transcript via youtube-transcript-api ---
+    transcript_md = ""
+    transcript_source = ""
+    if video_id:
+        try:
+            from youtube_transcript_api import YouTubeTranscriptApi, NoTranscriptFound, TranscriptsDisabled
+            try:
+                segments = YouTubeTranscriptApi.get_transcript(video_id)
+                transcript_source = "auto/manual captions"
+            except NoTranscriptFound:
+                # try any available language
+                tlist = YouTubeTranscriptApi.list_transcripts(video_id)
+                segments = next(iter(tlist)).fetch()
+                transcript_source = "translated captions"
+            lines = [f"[{int(s['start']//60):02d}:{int(s['start']%60):02d}] {s['text'].strip()}" for s in segments]
+            transcript_md = "\n".join(lines)
+        except ImportError:
+            transcript_source = "youtube-transcript-api not installed (pip install graphifyy[youtube])"
+        except Exception as exc:
+            transcript_source = f"transcript unavailable: {exc}"
+
+    # --- fallback: scrape description from page HTML ---
+    description_md = ""
+    if not transcript_md:
+        try:
+            html = _fetch_html(url)
+            description_md = _html_to_markdown(html, url)[:4000]
+        except Exception:
+            pass
+
+    content = f"""---
+source_url: {url}
+type: youtube
+title: "{_yaml_str(title)}"
+channel: "{_yaml_str(channel)}"
+video_id: {video_id or ''}
+captured_at: {now}
+contributor: {contributor or author or 'unknown'}
+transcript_source: {transcript_source}
+---
+
+# {title}
+
+**Channel:** {channel}
+**URL:** {url}
+
+"""
+    if transcript_md:
+        content += f"## Transcript\n\n{transcript_md}\n"
+    elif description_md:
+        content += f"## Page Content\n\n{description_md}\n"
+    else:
+        content += "_No transcript or description available._\n"
+
+    filename = f"youtube_{video_id or _safe_filename(url, '')}.md"
+    return content, filename
+
+
 def _download_binary(url: str, suffix: str, target_dir: Path) -> Path:
     """Download a binary file (PDF, image) directly."""
     filename = _safe_filename(url, suffix)
@@ -181,7 +272,14 @@ def _download_binary(url: str, suffix: str, target_dir: Path) -> Path:
     return out_path
 
 
-def ingest(url: str, target_dir: Path, author: str | None = None, contributor: str | None = None) -> Path:
+def ingest(
+    url: str,
+    target_dir: Path,
+    author: str | None = None,
+    contributor: str | None = None,
+    *,
+    _skip_crawl: bool = False,
+) -> Path:
     """
     Fetch a URL and save it into target_dir as a graphify-ready file.
 
@@ -211,6 +309,8 @@ def ingest(url: str, target_dir: Path, author: str | None = None, contributor: s
             content, filename = _fetch_tweet(url, author, contributor)
         elif url_type == "arxiv":
             content, filename = _fetch_arxiv(url, author, contributor)
+        elif url_type == "youtube":
+            content, filename = _fetch_youtube(url, author, contributor)
         else:
             content, filename = _fetch_webpage(url, author, contributor)
     except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
@@ -277,6 +377,61 @@ def save_query_result(
     out_path = memory_dir / filename
     out_path.write_text(content, encoding="utf-8")
     return out_path
+
+
+def ingest_crawl(
+    url: str,
+    target_dir: Path,
+    *,
+    max_pages: int = 50,
+    max_depth: int = 3,
+    delay: float = 0.5,
+    author: str | None = None,
+    contributor: str | None = None,
+) -> list[Path]:
+    """Ingest a URL and, when warranted, crawl its related sub-pages.
+
+    The reasoning engine (graphify.crawl.should_crawl) inspects the URL
+    pattern and the page HTML to decide whether crawling is appropriate.
+    Examples of when it fires automatically:
+      - Documentation sites  (/docs/, readthedocs.io, gitbook.io …)
+      - Wiki pages            (/wiki/, confluence, notion …)
+      - E-commerce catalogs  (/products/, /shop/, /category/ …)
+      - Help/KB centres      (/help/, /kb/, /faq/ …)
+      - Blogs / release notes (/blog/, /changelog …)
+
+    Returns a list of all saved Paths (start page first, then crawled pages).
+    If crawling is not warranted, the list contains only the start page.
+    """
+    from graphify.crawl import should_crawl, crawl as _crawl
+
+    # Always ingest the landing page first
+    initial = ingest(url, target_dir, author=author, contributor=contributor,
+                     _skip_crawl=True)
+    saved = [initial]
+
+    # Fetch HTML for reasoning (may re-fetch, but keeps ingest() clean)
+    try:
+        html = _fetch_html(url)
+    except Exception:
+        return saved
+
+    do_crawl, reason = should_crawl(url, html)
+    if not do_crawl:
+        print(f"[crawl] {reason} — single page only")
+        return saved
+
+    print(f"[crawl] {reason} — crawling up to {max_pages} sub-pages")
+    crawled = _crawl(
+        url, target_dir,
+        max_pages=max_pages,
+        max_depth=max_depth,
+        delay=delay,
+        author=author,
+        contributor=contributor,
+    )
+    saved.extend(crawled)
+    return saved
 
 
 if __name__ == "__main__":
